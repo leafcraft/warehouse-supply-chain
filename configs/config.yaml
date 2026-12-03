@@ -11,8 +11,9 @@
 # and is the single point of contact; SPECIALISTS that each do one job; a
 # FINISHER (shipment_dispatcher) that re-checks a release token, enforces
 # deterministic invariants, renders the real shipping manifest to ./out, and
-# fails closed (delete-on-block); first-class HUMAN members reached in their own
-# channel whose gates DEFAULT-DENY on silence; and the Manager as SUPERVISOR.
+# fails closed (delete-on-block); first-class HUMAN members answering in Studio's
+# Inbox — nothing is released or approved on their silence; and the Manager as
+# SUPERVISOR.
 # Systems of record (WMS / TMS / ERP / fleet API) are TOOLS inside agents —
 # commented mcp blocks + dev-store fallbacks that announce themselves — never
 # members. Every wire is conditional; silence never advances anything.
@@ -22,35 +23,27 @@
 # Gotchas:          claude_skills/leafmesh/nuances-and-gotchas.md
 
 name: "warehouse-supply-chain"
+description: "A warehouse team that allocates, picks, packs and ships each outbound order on the right carrier, with people handling exceptions, for distribution centres."
 version: "1.0.0"
 architecture: "managed_mesh"
 environment: "development"
 debug: true
 log_level: "INFO"
 
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-    auto_storage: true
-    decode_responses: true
-    default_ttl: 86400
-    session_ttl: 604800
-
 auto_discover:
   directory: "./agency"
   pattern: "*_agent.py"
   recursive: false
 
-# The Manager is the SUPERVISOR — it watches every hand-off and escalates stalls
-# / contract violations / repeated errors to the Warehouse Manager (the
-# accountable human). It is NOT a router in the middle of the team.
+# The Manager is the SUPERVISOR, not a router in the middle of the team (static
+# routing). It escalates to the Warehouse Manager (the accountable human) on a
+# non-retryable error (auth / bad request / credit / bad config), when 3
+# different agents fail in one order (max_errors_per_session), or when restarts
+# run out. A malformed hand-off only alerts. A question nobody answers is NOT
+# escalated: the seat's hold fallback goes into the audit log. Floor
+# exceptions, shrink and the dispatch release reach people via can_call wires.
 manager:
   model: "gpt-4o-mini"
-  domain: "generic"
   prompt: |
     This mesh runs warehouse outbound fulfilment. A successful order flows
     coordinator -> allocation (pick path + travel-minimised route + availability
@@ -59,50 +52,53 @@ manager:
     Standing roles run alongside: cycle-count / shrink control, returns,
     replenishment, supplier relations, humanoid-fleet telemetry.
 
-    Escalate to the Warehouse Manager when: an order loops on re-inspection past
-    its bound, a safety / damage / high-value exception is raised, a release gate
-    times out, cycle-count shrink runs systematic, or any agent hands off a
-    malformed artifact. Silence never advances an order.
+    The team's own wires send safety / damage / high-value exceptions to the
+    Ops Supervisor, and systematic cycle-count shrink and a carton worth $500
+    or more to the Warehouse Manager. You escalate to the Warehouse Manager
+    when agents keep failing. Silence never advances an order.
   routing:
     mode: static
   escalation:
     targets:
       - type: "human_agent"
         agent: "warehouse_manager_human"
-      - type: "webhook"
-        url: "${PAGER_WEBHOOK:https://events.pagerduty.com/v2/enqueue}"
-        method: "POST"
-        headers:
-          Content-Type: "application/json"
-        payload_template:
-          incident_id: "{{order_id}}"
-          severity: "{{severity}}"
-          message: "{{message}}"
-          session_id: "{{session_id}}"
+      # Webhook escalation (e.g. PagerDuty): create the vault connection
+      # 'escalation_webhook' (an "Add custom" record on the Infrastructure
+      # page, service type 'Outbound webhook'), then uncomment — here before the
+      # first start, in Studio's YAML editor after it (applies live, no restart).
+      # - type: "webhook"
+        # connection: escalation_webhook   # vault connection holds the URL + headers
+        # method: "POST"
+        # payload_template:
+          # incident_id: "{{order_id}}"
+          # severity: "{{severity}}"
+          # message: "{{message}}"
+          # session_id: "{{session_id}}"
     auto_escalate:
       max_retries: 2
       max_errors_per_session: 3
-      timeout_threshold: 2
-
-mesh:
-  call_timeout: 120
 
 # 2.4.131 runtime block — proof/plan-heavy agents (the supplier super-agent, the
 # coordinator) can run long. The 2.4.131 default dropped to 90s; raise it. NOTE:
 # the `timeouts` block is REJECTED by <=2.4.130 — it must ship WITH the 2.4.131
 # floor in requirements.txt, never before.
 timeouts:
+  mesh_call_default_timeout_s: 120
   llm_hard_timeout_s: 300
 
 # Event listeners (BRD-021) — the coordinator also wakes on order events written
 # to a Redis stream by the OMS. Redis Streams uses the core redis dep (no extra).
-# Distinct from the SDK's primary Redis above; point ${ORDER_EVENTS_REDIS_URL} at
-# the stream the OMS publishes to.
-brokers:
-  order_events:
-    type: redis_streams
-    url: "${ORDER_EVENTS_REDIS_URL:redis://localhost:6379}"
-    db: 1
+# Distinct from the SDK's primary Redis above; the stream's address lives in
+# the vault connection 'order_events' (never here).
+# brokers:
+  # Day 0 this broker is off: create the vault connection 'order_events' on
+  # Infrastructure → Brokers & queues → Redis Streams, then uncomment it and
+  # its agents' listen_events — here before the first start, in Studio's YAML
+  # editor after it (applies live, no restart).
+  # order_events:
+    # type: redis_streams
+    # connection: order_events   # vault connection (Infrastructure → Brokers & queues → Redis Streams) holds the address
+    # db: 1
 
 data_structures:
   OrderEvent:
@@ -122,89 +118,68 @@ entry_points:
   - name: "order_placed"
     target: "fulfillment_coordinator_agent"
     description: "OMS order webhook — the Coordinator opens the order."
-    condition: always
   - name: "order_status"
     target: "fulfillment_coordinator_agent"
     description: "Anyone asks 'where is my order?' — the Coordinator answers from the record."
-    condition: always
   - name: "manual_action"
     target: "fulfillment_coordinator_agent"
     description: "Operator-triggered action routed through the Coordinator."
-    condition: always
   - name: "return_received"
     target: "returns_handler_agent"
     description: "A returned item arrives at the warehouse."
-    condition: always
   - name: "restock_event"
     target: "inventory_agent"
     description: "Inbound restock — update inventory."
-    condition: always
   - name: "cycle_count_scheduled"
     target: "inventory_control_agent"
     description: "Nightly cycle-count sweep (mode: count) — fans out across zones."
-    condition: always
   - name: "cycle_count_ingest"
     target: "inventory_control_agent"
     description: "Record one physical-count result (mode: ingest)."
-    condition: always
   - name: "inventory_recon"
     target: "inventory_control_agent"
     description: "Reconcile physical vs system; flag systematic shrink (mode: report)."
-    condition: always
   - name: "reorder_sweep"
     target: "replenishment_planner_agent"
     description: "Sweep all SKUs and surface reorder recommendations."
-    condition: always
   - name: "sku_master_update"
     target: "replenishment_planner_agent"
     description: "Set / adjust one SKU's on-hand qty / reorder thresholds."
-    condition: always
   - name: "carrier_select"
     target: "carrier_selector_agent"
     description: "Packed carton ready — pick the cheapest carrier meeting SLA."
-    condition: always
   - name: "carrier_outage_failover"
     target: "carrier_selector_agent"
     description: "Primary carrier outage — fail over to next-cheapest meeting SLA."
-    condition: always
   - name: "humanoid_status"
     target: "humanoid_status_agent"
     description: "Humanoid telemetry event (battery / fault / location)."
-    condition: always
   - name: "supplier_relations_onboarding"
     target: "supplier_relations_agent"
     description: "Update / approve a supplier's onboarding state (mode: onboarding)."
-    condition: always
   - name: "supplier_relations_sourcing"
     target: "supplier_relations_agent"
     description: "Find qualified alternates for a SKU / category (mode: sourcing)."
-    condition: always
   - name: "supplier_quarterly_scorecard"
     target: "supplier_relations_agent"
     description: "Quarterly scorecard aggregation across all suppliers (mode: scorecard)."
-    condition: always
   - name: "release_reply"
     target: "warehouse_manager_human"
     description: "HITL resume — the Warehouse Manager authorises (or holds) a dispatch release."
-    condition: always
   - name: "supervisor_reply"
     target: "ops_supervisor_human"
     description: "HITL resume — the Ops Supervisor answers a floor exception."
-    condition: always
   # Direct-call entries — every non-human, non-terminal agent is API-addressable
   # (bypasses the upstream chain) for ad-hoc invocation / debugging.
   - name: "direct_call_allocation"
     target: "allocation_agent"
     description: "On-demand direct call to allocation (also computes the pick route)."
-    condition: always
   - name: "direct_call_exception"
     target: "exception_agent"
     description: "On-demand direct call to the exception handler."
-    condition: always
   - name: "direct_call_dispatch"
     target: "shipment_dispatcher_agent"
     description: "On-demand direct call to the shipment dispatcher (finisher)."
-    condition: always
 
 agents:
 
@@ -227,30 +202,52 @@ agents:
       the requester informed — you never allocate stock, pick, pack, select a
       carrier, or authorise a release yourself.
 
-      On a new order: open it, record the received time, hand it to allocation.
-      On a status ask: answer current stage / waiting-on / next gate from the
-      order record — nothing invented. Route any specialist's blocking exception
-      to the Warehouse Manager; never make the floor call yourself.
+      action MUST be one of: open_order (a new order) | status (a status ask) |
+      escalate (any specialist's blocking exception goes to the Warehouse
+      Manager; never make the floor call yourself). When the Ops Supervisor
+      escalates a floor exception to you (human_message "escalate"), your
+      action is escalate — the Warehouse Manager takes it from there.
+
+      Before each job, load its playbook section: `open_order`, `status`, `escalate`.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": ..., "order_id": ..., "stage": ..., "waiting_on": ..., "summary": ...}
+    playbook:
+      - intent: open_order
+        description: "How to open an outbound order when it arrives."
+        responsibility: |
+          1. Open the order.
+          2. Record the received time.
+          3. Hand it to allocation.
+        variables: [order_id]
+      - intent: status
+        description: "How to answer a status ask on an order."
+        responsibility: |
+          1. Read the order record.
+          2. Answer current stage / waiting-on / next step from the order record
+             — nothing invented.
+        variables: [order_id, stage, waiting_on]
+      - intent: escalate
+        description: "How to hand a blocking exception to the Warehouse Manager."
+        responsibility: |
+          1. Recognise a specialist's blocking exception, or an Ops Supervisor
+             escalation of a floor exception.
+          2. Route it to the Warehouse Manager with what is known in the summary;
+             do not make the floor call yourself.
+        variables: [order_id, summary]
     yields:
       action: "string"        # open_order | status | escalate
       order_id: "string"
       stage: "string"
       waiting_on: "string"
       summary: "string"
-    inputs:
-      order: "object"
-      order_id: "string"
-      message: "string"
     # Order events (BRD-021) — the OMS writes order.created events to a Redis
     # stream; the Coordinator consumes them in parallel with the webhook entry.
-    listen_events:
-      - broker: order_events
-        stream: "orders.created"
-        consumer_group: "fulfillment-coordinator"
-        batch_size: 10
+    # listen_events:
+      # - broker: order_events
+        # stream: "orders.created"
+        # consumer_group: "fulfillment-coordinator"
+        # batch_size: 10
     can_call:
       - agent: "allocation_agent"
         condition: "calling_agent_response.action == 'open_order'"
@@ -279,10 +276,6 @@ agents:
       order_id: "string"
       all_available: "boolean"           # @chain availability gate verdict
       short_lines: "list"                # [{sku, requested, available}] — gated lines
-    inputs:
-      order: "object"
-      order_id: "string"
-      pick_plan: "list"
     can_call:
       - agent: "inventory_agent"
         condition: "calling_agent_response.all_available == true"
@@ -296,7 +289,8 @@ agents:
   # ─────────────────────────────────────────────────────────────────────────
   # inventory_agent — confirms stock + reserves units. Store-grounded day-0
   # (agency/inventory_agent.py reserves against the seeded WMS and announces
-  # available:false when a SKU is unknown); wire the WMS by uncommenting mcp.
+  # available:false when a SKU is unknown); wire the WMS by uncommenting its
+  # integration: mcp block (here before the first start, Studio's YAML editor after).
   # ─────────────────────────────────────────────────────────────────────────
   inventory_agent:
     name: "inventory_agent"
@@ -308,19 +302,22 @@ agents:
       short_skus: "list"                 # [{sku, requested, available}]
       reservation_id: "string"
       available: "boolean"               # dev-store fallback announces itself
-    inputs:
-      pick_plan: "list"
-      payload: "object"
-    # ── To wire the real WMS, uncomment and set the URL. NOTE: the SDK rejects
-    #    an http mcp block with an EMPTY url at load, so this ships COMMENTED —
-    #    fill the URL, then uncomment. Until then the dev-store body answers. ──
-    # mcp:
-    #   - transport: http
-    #     url: "${WMS_MCP_URL}"
-    #     token: "${WMS_MCP_TOKEN:}"
-    #     use: [check_and_reserve_stock]
-    #     name: wms
-    #     timeout: 30
+    # ── To wire the real WMS: create the vault connection 'wms_mcp' on
+    #    Infrastructure → Integrations → MCP (or an "Add custom" record, service
+    #    type Tools, base URL = the MCP server's address; its token lives
+    #    there too, never here), then uncomment — here before the first start,
+    #    in Studio's YAML editor after it. The same connection serves every WMS block
+    #    below. Until then the dev-store body answers. ──
+    # A programmatic agent takes its connector as `integration:` +
+    # `connector_config:` (an `mcp:` list is refused on agent_type
+    # programmatic). The connector's response is handed to this agent's
+    # Python body as its first argument — adapt the body before uncommenting.
+    # integration: mcp
+    # connector_config:
+    #   connection: wms_mcp   # vault connection holds the URL + token
+    #   transport: http
+    #   tool_name: check_and_reserve_stock
+    #   timeout: 30
     can_call:
       - agent: "exception_agent"
         condition: "calling_agent_response.all_in_stock == false"
@@ -385,24 +382,17 @@ agents:
     enforce_yields_retry: 2
     yields:
       exception_type: "string"
-      severity: "number"
+      severity: {type: number, judgement: true}
       recommended_action: "string"
       requires_supervisor: "boolean"
       supervisor_briefing: "string"
       order_id: "string"
       floor_reason: "string"             # @chain severity floor — why it escalated
-    inputs:
-      upstream_yields: "object"
-      order_id: "string"
-      sku: "string"
-      unit_id: "string"
     can_call:
       - agent: "ops_supervisor_human"
         condition: "calling_agent_response.requires_supervisor == true or calling_agent_response.severity >= 0.7 or calling_agent_response.exception_type == 'safety'"
       - agent: "warehouse_audit_logger_agent"
         condition: "calling_agent_response.severity < 0.7 and calling_agent_response.requires_supervisor == false and calling_agent_response.exception_type != 'safety'"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # picker_humanoid — physical pick from bins (humanoid fleet dispatcher).
@@ -419,9 +409,6 @@ agents:
       picked_units: "number"
       damage_flag: "boolean"
       picker_id: "string"
-    inputs:
-      pick_sequence: "list"
-      assigned_resource: "string"
     can_call:
       - agent: "inspection_humanoid"
         condition: "calling_agent_response.damage_flag == true"
@@ -439,8 +426,6 @@ agents:
       inspection_result: "string"        # pass | fail | indeterminate
       condition_notes: "list"
       safe_to_ship: "boolean"
-    inputs:
-      pick_status: "string"
     can_call:
       - agent: "packer_humanoid"
         condition: "calling_agent_response.safe_to_ship == true"
@@ -458,9 +443,6 @@ agents:
       carton_id: "string"
       weight_kg: "number"
       packed: "boolean"
-    inputs:
-      picked_units: "number"
-      order_id: "string"
     can_call:
       - agent: "carrier_selector_agent"
         condition: "calling_agent_response.packed == true"
@@ -482,19 +464,20 @@ agents:
       rationale: "string"
       tracking_number_placeholder: "string"
       carton_id: "string"
-    inputs:
-      carton_id: "string"
-      weight_kg: "number"
-      destination: "object"
-      sla_days: "number"
-    # ── Wire the real TMS by uncommenting (fill the URL first). ──
-    # mcp:
-    #   - transport: http
-    #     url: "${TMS_MCP_URL}"
-    #     token: "${TMS_MCP_TOKEN:}"
-    #     use: [select_carrier]
-    #     name: tms
-    #     timeout: 30
+    # ── Wire the real TMS: create the vault connection 'tms_mcp' on
+    #    Infrastructure → Integrations → MCP (or an "Add custom" record, service
+    #    type Tools), then uncomment — here before the first start, in Studio's
+    #    YAML editor after it (applies live, no restart). ──
+    # A programmatic agent takes its connector as `integration:` +
+    # `connector_config:` (an `mcp:` list is refused on agent_type
+    # programmatic). The connector's response is handed to this agent's
+    # Python body as its first argument — adapt the body before uncommenting.
+    # integration: mcp
+    # connector_config:
+    #   connection: tms_mcp   # vault connection holds the URL + token
+    #   transport: http
+    #   tool_name: select_carrier
+    #   timeout: 30
     can_call:
       - agent: "shipment_dispatcher_agent"
         condition: "calling_agent_response.sla_met == true"
@@ -529,9 +512,6 @@ agents:
       status: "string"                  # routed | released | dispatched | blocked
       block_reasons: "list"
       carton_id: "string"
-    inputs:
-      carton_id: "string"
-      upstream_yields: "object"
     can_call:
       - agent: "warehouse_manager_human"
         condition: "calling_agent_response.status == 'routed'"
@@ -549,8 +529,6 @@ agents:
       truck_id: "string"
       loaded_at_utc: "string"
       loaded: "boolean"
-    inputs:
-      carton_id: "string"
     can_call:
       - agent: "warehouse_audit_logger_agent"
         condition: "calling_agent_response.loaded == true"
@@ -569,15 +547,16 @@ agents:
       return_status: "string"            # restocked | scrapped | refurbish
       restocked_units: "number"
       available: "boolean"
-    inputs:
-      payload: "object"
-    # mcp:
-    #   - transport: http
-    #     url: "${WMS_MCP_URL}"
-    #     token: "${WMS_MCP_TOKEN:}"
-    #     use: [process_return]
-    #     name: wms
-    #     timeout: 30
+    # A programmatic agent takes its connector as `integration:` +
+    # `connector_config:` (an `mcp:` list is refused on agent_type
+    # programmatic). The connector's response is handed to this agent's
+    # Python body as its first argument — adapt the body before uncommenting.
+    # integration: mcp
+    # connector_config:
+    #   connection: wms_mcp   # vault connection holds the URL + token
+    #   transport: http
+    #   tool_name: process_return
+    #   timeout: 30
     can_call:
       - agent: "inventory_agent"
         condition: "calling_agent_response.return_status == 'restocked'"
@@ -586,10 +565,10 @@ agents:
 
   # ═════════════════════════════════════════════════════════════════════════
   # inventory_control_agent — cycle counts, ingest, shrink reconciliation.
-  # PARALLEL INSTANCES (2.4.118+): a nightly sweep fans out into copies, each
+  # PARALLEL COPIES (scaling.copies): a nightly sweep fans out into copies, each
   # claiming a DISJOINT batch of SKUs via the atomic claim
   # (agency/_shared/store.claim_count_batch) so copies split the backlog instead
-  # of duplicating it. instances_handoff: last combines the copies — counts SUM
+  # of duplicating it. copies.handoff: last combines the copies — counts SUM
   # (correct: skus_counted / over_tolerance_count are additive). The per-copy
   # @chain enforce_shrink_floor re-asserts the 2% tolerance + manager-attention
   # floor on its OWN batch; the combined max_variance_pct is a summed ratio, so
@@ -602,8 +581,11 @@ agents:
     agent_type: "programmatic"
     communication_type: "chain"
     description: "Inventory control — cycle counts, ingest, reconciliation; parallel-instance sweep; shrink floor."
-    instances: 3
-    instances_handoff: last
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 3
+        handoff: last
     wake_up: "0 3 * * *"
     timezone: "America/Denver"
     wake_up_input:
@@ -622,22 +604,16 @@ agents:
       total_variance_units: "number"
       requires_manager_action: "boolean"
       recon_briefing: "string"
-    inputs:
-      trigger: "string"
-      mode: "string"
-      sku: "string"
-      zone: "string"
-      bin: "string"
-      system_qty: "number"
-      physical_qty: "number"
-      counter_id: "string"
-    # mcp:
-    #   - transport: http
-    #     url: "${WMS_MCP_URL}"
-    #     token: "${WMS_MCP_TOKEN:}"
-    #     use: [get_cycle_count_results]
-    #     name: wms
-    #     timeout: 30
+    # A programmatic agent takes its connector as `integration:` +
+    # `connector_config:` (an `mcp:` list is refused on agent_type
+    # programmatic). The connector's response is handed to this agent's
+    # Python body as its first argument — adapt the body before uncommenting.
+    # integration: mcp
+    # connector_config:
+    #   connection: wms_mcp   # vault connection holds the URL + token
+    #   transport: http
+    #   tool_name: get_cycle_count_results
+    #   timeout: 30
     can_call:
       - agent: "exception_agent"
         condition: "calling_agent_response.max_variance_pct > 0.02"
@@ -645,8 +621,6 @@ agents:
         condition: "calling_agent_response.systematic_short_zone_count > 0 or calling_agent_response.over_tolerance_count > 20"
       - agent: "warehouse_audit_logger_agent"
         condition: "always"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ─────────────────────────────────────────────────────────────────────────
   # replenishment_planner_agent — reorder recommendations off the SKU master.
@@ -665,30 +639,25 @@ agents:
       critical_stockout_count: "number"
       replenishment_briefing: "string"
       available: "boolean"
-    inputs:
-      mode: "string"
-      sku: "string"
-      description: "string"
-      qty_on_hand: "number"
-      reorder_point: "number"
-      target_qty: "number"
-      lead_time_days: "number"
-      supplier_id: "string"
-      delta: "number"
-    # mcp:
-    #   - transport: http
-    #     url: "${ERP_MCP_URL}"
-    #     token: "${ERP_MCP_TOKEN:}"
-    #     use: [get_reorder_recommendations]
-    #     name: erp
-    #     timeout: 30
+    # ── Wire the real ERP/SRM: create the vault connection 'erp_mcp' on
+    #    Infrastructure → Integrations → MCP (or an "Add custom" record, service
+    #    type Tools), then uncomment — here before the first start, in Studio's
+    #    YAML editor after it (applies live, no restart). ──
+    # A programmatic agent takes its connector as `integration:` +
+    # `connector_config:` (an `mcp:` list is refused on agent_type
+    # programmatic). The connector's response is handed to this agent's
+    # Python body as its first argument — adapt the body before uncommenting.
+    # integration: mcp
+    # connector_config:
+    #   connection: erp_mcp   # vault connection holds the URL + token
+    #   transport: http
+    #   tool_name: get_reorder_recommendations
+    #   timeout: 30
     can_call:
       - agent: "ops_supervisor_human"
         condition: "calling_agent_response.critical_stockout_count > 0"
       - agent: "warehouse_audit_logger_agent"
         condition: "always"
-    auto_store_response: true
-    auto_store_yields: true
 
   # ═════════════════════════════════════════════════════════════════════════
   # supplier_relations_agent — ONE supplier relationship manager, three
@@ -727,10 +696,13 @@ agents:
 
       Load the `supplier_playbook` for the exact onboarding / sourcing /
       scorecard rules. Use lookup_supplier / find_alternates for on-demand
-      lookups the pulled context did not already carry.
+      lookups the pulled context did not already carry. steps_complete,
+      steps_remaining and suppliers_requiring_action are lists of ids; each
+      shortlist item is {"supplier_id", "lead_time_days", "preferred"}; each
+      scorecards item is {"supplier_id", "grade", "requires_action"}.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
-      {"mode": "", "supplier_id": "", "legal_name": "", "category": "", "status": "", "rejection_reason": "", "steps_complete": [], "steps_remaining": [], "esg_risk": "", "kyc_status": "", "banking_verified": false, "insurance_required": false, "insurance_provided": false, "requires_procurement_lead_approval": false, "requires_compliance_review": false, "updated_at_utc": "", "run_id": "", "sku": "", "reason": "", "preferred_count": 0, "market_count": 0, "shortlist": [], "shortlist_size": 0, "requires_rfq": false, "requires_procurement_lead": false, "no_qualified_alternates": false, "generated_at_utc": "", "period": "", "scorecards": [], "scorecard_count": 0, "suppliers_requiring_action": [], "action_count": 0, "requires_procurement_lead_review": false}
+      {"mode": "", "supplier_id": "", "legal_name": "", "category": "", "status": "", "rejection_reason": "", "steps_complete": [], "steps_remaining": [], "esg_risk": "", "kyc_status": "", "banking_verified": false, "insurance_required": false, "insurance_provided": false, "requires_procurement_lead_approval": false, "requires_compliance_review": false, "updated_at_utc": "", "run_id": "", "sku": "", "sourcing_reason": "", "preferred_count": 0, "market_count": 0, "shortlist": [], "shortlist_size": 0, "requires_rfq": false, "requires_procurement_lead": false, "no_qualified_alternates": false, "generated_at_utc": "", "period": "", "scorecards": [], "scorecard_count": 0, "suppliers_requiring_action": [], "action_count": 0, "requires_procurement_lead_review": false}
     playbook:
       - intent: supplier_playbook
         description: "The onboarding gates, sourcing ranking, and scorecard grade bands."
@@ -744,7 +716,7 @@ agents:
           / technology. status approved ONLY when every gate passes; then
           requires_procurement_lead_approval true (final human sign-off).
 
-          SOURCING (mode: sourcing): missing sku/category -> reason missing_keys,
+          SOURCING (mode: sourcing): missing sku/category -> sourcing_reason missing_keys,
           no_qualified_alternates false (a skip is NOT "no alternates"). Only
           candidates whose categories include the requested one and whose esg_risk
           meets the floor (low->low; medium->low|medium; default medium). Rank by
@@ -773,8 +745,8 @@ agents:
       category: "string"
       status: "string"
       rejection_reason: "string"
-      steps_complete: "list"
-      steps_remaining: "list"
+      steps_complete: {type: array, items: string}
+      steps_remaining: {type: array, items: string}
       esg_risk: "string"
       kyc_status: "string"
       banking_verified: "boolean"
@@ -785,31 +757,21 @@ agents:
       updated_at_utc: "string"
       run_id: "string"
       sku: "string"
-      reason: "string"
+      sourcing_reason: "string"
       preferred_count: "number"
       market_count: "number"
-      shortlist: "list"
+      shortlist: {type: array, items: {type: object, fields: {supplier_id: string, lead_time_days: number, preferred: boolean}}}
       shortlist_size: "number"
       requires_rfq: "boolean"
       requires_procurement_lead: "boolean"
       no_qualified_alternates: "boolean"
       generated_at_utc: "string"
       period: "string"
-      scorecards: "list"
+      scorecards: {type: array, items: {type: object, fields: {supplier_id: string, grade: string, requires_action: boolean}}}
       scorecard_count: "number"
-      suppliers_requiring_action: "list"
+      suppliers_requiring_action: {type: array, items: string}   # supplier ids
       action_count: "number"
       requires_procurement_lead_review: "boolean"
-    inputs:
-      upstream_yields: "object"
-      mode: "string"
-      supplier_id: "string"
-      sku: "string"
-      category: "string"
-      reason: "string"
-      esg_floor: "string"
-      supplier_signals: "list"
-      period: "string"
     can_call:
       - agent: "warehouse_manager_human"
         condition: "calling_agent_response.requires_procurement_lead_approval == true"
@@ -825,22 +787,18 @@ agents:
         condition: "calling_agent_response.no_qualified_alternates == true"
       - agent: "warehouse_manager_human"
         condition: "calling_agent_response.requires_procurement_lead_review == true"
-    auto_store_response: true
-    auto_store_yields: true
 
   # humanoid_status_agent — humanoid fleet telemetry (battery / fault / location).
   humanoid_status_agent:
     name: "humanoid_status_agent"
     agent_type: "programmatic"
-    communication_type: "execute"
+    communication_type: "chain"
     description: "Humanoid fleet telemetry — battery / fault / location (store-grounded; fleet-API swap in PROD)."
     yields:
       total_units: "number"
       offline_units: "number"
       low_battery_units: "number"
       fault_alerts: "list"               # [{unit_id, fault_code, severity}]
-    inputs:
-      payload: "object"
     can_call:
       - agent: "ops_supervisor_human"
         condition: "calling_agent_response.fault_alerts != []"
@@ -848,68 +806,91 @@ agents:
         condition: "always"
 
   # ═════════════════════════════════════════════════════════════════════════
-  # HUMAN members — first-class, reached in their own channel (webhook). Every
-  # gate DEFAULT-DENIES on timeout (fallback -> held_for_review -> audit).
-  # `dual` belongs on the human/webhook boundary agent ONLY; they never call
-  # each other (a dual->dual edge auto-bounces — gotcha #17). Human->human
-  # escalation is handled by the Manager SUPERVISOR (manager.escalation), not a
-  # hardcoded wire.
+  # HUMAN members — first-class, answering in Studio's Inbox. Timeouts follow
+  # the floor: the Ops Supervisor answers a floor exception within 30 min; the
+  # Warehouse Manager answers a dispatch release within 2h, inside the same
+  # day's carrier cut-off.
+  # Every seat is `chain` with a reply_reader: the person types a reply, the
+  # reader turns it into `verdict`, and the routes read
+  # `calling_agent_response.verdict`. 'answer' + from_agent goes back to ONLY
+  # the agent that asked; 'hold' is anything else. If nobody answers in time,
+  # the seat's fallback_response (verdict: hold, plus from_agent) goes
+  # through its routes like a reply — into the audit log. Nothing is
+  # released or approved on silence. Every verdict a seat can give has a
+  # route. The seats never call each other; escalation goes through the
+  # Coordinator — the supervisor's "escalate" goes to the Coordinator, which
+  # hands it to the Warehouse Manager.
   # ═════════════════════════════════════════════════════════════════════════
   ops_supervisor_human:
     name: "ops_supervisor_human"
     agent_type: "human"
-    human_interface: webhook
-    communication_type: "dual"
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, escalate, hold, resolved. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed."
     human_timeout_seconds: 1800          # 30 min — floor exceptions need fast response
     description: "Ops Supervisor — floor decisions, exceptions, safety, humanoid faults."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
       message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
     yields:
+      verdict: "string"           # answer | escalate | hold | resolved
       human_message: "string"            # resolved | escalate | held_for_review
-    inputs:
-      order_id: "string"
-      exception: "object"
     can_call:
+      # Beyond the supervisor's authority → the Coordinator, which escalates it
+      # to the Warehouse Manager (a human never calls a human directly).
+      - agent: "fulfillment_coordinator_agent"
+        condition: "calling_agent_response.verdict == 'escalate'"
       - agent: "warehouse_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict == 'resolved' or calling_agent_response.verdict == 'hold'"
+      - agent: exception_agent
+        condition: "calling_agent_response.from_agent == 'exception_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: replenishment_planner_agent
+        condition: "calling_agent_response.from_agent == 'replenishment_planner_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: humanoid_status_agent
+        condition: "calling_agent_response.from_agent == 'humanoid_status_agent' and calling_agent_response.verdict == 'answer'"
 
   warehouse_manager_human:
     name: "warehouse_manager_human"
     agent_type: "human"
-    human_interface: webhook
-    communication_type: "dual"
-    human_timeout_seconds: 14400         # 4 h — tier-2 governance + dispatch release
-    description: "Warehouse Manager — accountable owner: dispatch release, tier-2 governance, supplier gates, shrink."
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: "chain"
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold, reject. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed."
+    human_timeout_seconds: 7200          # 2 h — a dispatch release must clear the day's carrier cut-off
+    description: "Warehouse Manager — accountable owner: dispatch release of a $500+ carton, supplier gates, systematic shrink."
     fallback_on_timeout: true
     fallback_response:
       human_decision: held
       human_message: held_for_review
+      verdict: hold
       message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
     yields:
+      verdict: "string"           # answer | approve | hold | reject
       human_message: "string"            # approved | rejected | held_for_review
-    inputs:
-      order_id: "string"
-      carton_id: "string"
     can_call:
+      # A dispatch release the dispatcher asked for → back to the dispatcher.
       - agent: "shipment_dispatcher_agent"
-        condition: "calling_agent_response.human_message == 'approved'"
+        condition: "calling_agent_response.verdict == 'approve' and calling_agent_response.from_agent == 'shipment_dispatcher_agent'"
+      # Every other approval (supplier gate, shrink, escalation) is a decision
+      # on record; rejected / held are recorded too. Nothing ships from here.
       - agent: "warehouse_audit_logger_agent"
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "(calling_agent_response.verdict == 'approve' and calling_agent_response.from_agent != 'shipment_dispatcher_agent') or calling_agent_response.verdict == 'reject' or calling_agent_response.verdict == 'hold'"
+      - agent: fulfillment_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'fulfillment_coordinator_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: allocation_agent
+        condition: "calling_agent_response.from_agent == 'allocation_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: inventory_control_agent
+        condition: "calling_agent_response.from_agent == 'inventory_control_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: supplier_relations_agent
+        condition: "calling_agent_response.from_agent == 'supplier_relations_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: shipment_dispatcher_agent
+        condition: "calling_agent_response.from_agent == 'shipment_dispatcher_agent' and calling_agent_response.verdict == 'answer'"
 
   # ═════════════════════════════════════════════════════════════════════════
   # WORM audit sink — hash-chained, append-only, the terminus of every path.
@@ -919,7 +900,7 @@ agents:
     name: "warehouse_audit_logger_agent"
     agent_type: "external"
     framework: "custom"
-    communication_type: "execute"
+    communication_type: "chain"
     description: "WORM audit — hash-chains every pick, pack, ship, exception, humanoid action, and held gate. Terminus."
     connector_config:
       sink_type: "local_file"
@@ -929,7 +910,4 @@ agents:
       written_at_utc: "string"
       hash_chain_prev: "string"
       hash_chain_current: "string"
-    inputs:
-      session_id: "string"
-      payload: "object"
     can_call: []
